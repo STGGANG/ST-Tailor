@@ -1,4 +1,4 @@
-/* ST Tailor 1.9.62 */
+/* ST Tailor 1.9.63 */
 (() => {
   'use strict';
   // The script build runs inside Tavern Helper's iframe, so the real page is the parent window; the extension build runs in that window directly.
@@ -6,7 +6,7 @@
   const doc = host.document;
   const GLOBAL = '__ST_TAILOR__';
   const STORAGE = 'st_tailor_v1';
-  const VERSION = "1.9.62";
+  const VERSION = "1.9.63";
   const IN_JSDOM = /jsdom/i.test(window.navigator?.userAgent || '');
   // Search only inside #chat, not the whole document: this runs on every DOM change, so keep it cheap.
   function welcomePanel() { return doc.getElementById('chat')?.getElementsByClassName('welcomePanel')[0] || null; }
@@ -1052,7 +1052,10 @@
       if (h.recentTitle && !h.recent) out.push('#chat .welcomePanel .recentChatsTitle', '#chat .welcomePanel .welcomeHeader::before', '#chat .welcomePanel .welcomeHeader::after');
       if ((h.recent || h.recentTitle) && h.links && h.temporary) out.push('#chat .welcomePanel .welcomeHeader');
       // The assistant's greeting/notice messages on the home (home screen only)
-      if (h.assistant) out.push('#chat:has(> .welcomePanel) > .mes');
+      // A sibling selector on purpose (SillyTavern puts the home panel first, its messages after it):
+      // #chat:has(> .welcomePanel) > .mes made every change inside any chat restyle the whole chat, and
+      // .mes:has(~ .welcomePanel) did the same to every earlier message.
+      if (h.assistant) out.push('#chat > .welcomePanel ~ .mes');
       if (h.links || h.temporary) out.push('#chat .welcomePanel .welcomeShortcuts > .welcomeShortcutsSeparator');
       if (h.links && h.temporary) out.push('#chat .welcomePanel .welcomeShortcuts');
       // Version row with nothing left in it (version and manage buttons all hidden): drop the whole row, not an empty gap.
@@ -1326,6 +1329,115 @@
         if (style.textContent !== lastText) { host.clearTimeout(timer); timer = host.setTimeout(swap, 0); }
       },
       dispose() { watcher?.disconnect(); watcher = null; watched = null; host.clearTimeout(timer); timer = null; },
+    };
+  })();
+  // SillyTavern's own style.css raises the top settings holder with
+  //   body:has(.drawer-content.maximized | .drawer-content.open | #character_popup.open) #top-settings-holder:has(<an open drawer>)
+  // The body:has() is first checked when a drawer opens, and from then until reload Chromium restyles every
+  // div/input/label/small… of the page whenever an element is added or removed or an inline style is written anywhere
+  // (7–40 ms a change in a 100-message chat). This swaps the rule for one that reads the same three conditions from
+  // a class on the holder, kept current from script. Same declarations, same specificity, same place in the sheet.
+  const coreHasGuard = (() => {
+    const PART = /^body:has\((\.drawer-content\.maximized|\.drawer-content\.open|#character_popup\.open)\)\s+#top-settings-holder(:has\(.+\))$/;
+    const FLAG = 'stt-raise', FLAG_POPUP = 'stt-raise-popup';
+    let observer = null, swapped = null, watchedCount = -1;
+
+    function splitSelectors(text) {
+      const parts = [];
+      let depth = 0, current = '';
+      for (const ch of text) {
+        if (ch === '(' || ch === '[') depth++;
+        else if (ch === ')' || ch === ']') depth--;
+        if (ch === ',' && depth === 0) { parts.push(current.trim()); current = ''; } else current += ch;
+      }
+      parts.push(current.trim());
+      return parts;
+    }
+    function find(list, parent) {
+      for (let index = 0; index < list.length; index++) {
+        const rule = list[index];
+        if (rule.selectorText !== undefined && rule.style) {
+          if (rule.selectorText.includes('body:has(') && rule.selectorText.includes('#top-settings-holder:has(')) return { parent, index, rule };
+        } else if (rule.cssRules && !rule.styleSheet) {
+          const inner = find(rule.cssRules, rule);
+          if (inner) return inner;
+        }
+      }
+      return null;
+    }
+    function locate() {
+      for (const sheet of doc.styleSheets) {
+        // Only SillyTavern's own linked sheets: themes and other extensions are theirs to fix.
+        if (!sheet.href || !/\/(style\.css|css\/[^/]+\.css)(\?|$)/.test(sheet.href)) continue;
+        let rules;
+        try { rules = sheet.cssRules; } catch { continue; }
+        const found = find(rules, sheet);
+        if (found) return found;
+      }
+      return null;
+    }
+    function replacement(rule) {
+      const selectors = [];
+      for (const part of splitSelectors(rule.selectorText)) {
+        const match = part.match(PART);
+        if (!match) return null;   // a form this was not written for: leave SillyTavern's rule alone
+        // :not(...) is always true on body and weighs exactly what the :has(...) it replaces did.
+        selectors.push(match[1].startsWith('#')
+          ? `body:not(#stt-0.stt-0) #top-settings-holder:where(.${FLAG_POPUP})${match[2]}`
+          : `body:not(.stt-0.stt-0) #top-settings-holder:where(.${FLAG})${match[2]}`);
+      }
+      return `${selectors.join(', ')} { ${rule.style.cssText} }`;
+    }
+    function sync() {
+      const holder = doc.getElementById('top-settings-holder');
+      if (!swapped || !holder) return;
+      let raise = false;
+      for (const node of doc.getElementsByClassName('drawer-content')) {
+        if (node.classList.contains('maximized') || node.classList.contains('open')) { raise = true; break; }
+      }
+      holder.classList.toggle(FLAG, raise);
+      holder.classList.toggle(FLAG_POPUP, !!doc.getElementById('character_popup')?.classList.contains('open'));
+    }
+    // Watches only the panels themselves (a dozen elements), so other class changes on the page cost nothing.
+    function watch() {
+      if (!swapped || !observer) return;
+      const panels = doc.getElementsByClassName('drawer-content');
+      if (panels.length === watchedCount) return;
+      watchedCount = panels.length;
+      observer.disconnect();
+      for (const node of panels) observer.observe(node, { attributes: true, attributeFilter: ['class'] });
+      const popup = doc.getElementById('character_popup');
+      if (popup && !popup.classList.contains('drawer-content')) observer.observe(popup, { attributes: true, attributeFilter: ['class'] });
+      sync();
+    }
+    return {
+      install() {
+        if (swapped || !host.MutationObserver) return;
+        try {
+          const found = locate();
+          const text = found && replacement(found.rule);
+          if (!text) return;
+          const original = found.rule.cssText;
+          found.parent.deleteRule(found.index);
+          try { found.parent.insertRule(text, found.index); } catch (error) { found.parent.insertRule(original, found.index); throw error; }
+          swapped = { parent: found.parent, rule: found.parent.cssRules[found.index], original };
+          observer = new host.MutationObserver(sync);
+          watch();
+        } catch { /* leave SillyTavern as it is */ }
+      },
+      // Poll tick: panels added later by other extensions join the watch list.
+      check() { watch(); },
+      dispose() {
+        observer?.disconnect(); observer = null; watchedCount = -1;
+        if (swapped) {
+          try {
+            const index = [...swapped.parent.cssRules].indexOf(swapped.rule);
+            if (index >= 0) { swapped.parent.deleteRule(index); swapped.parent.insertRule(swapped.original, index); }
+          } catch { /* the sheet is gone */ }
+          swapped = null;
+        }
+        doc.getElementById('top-settings-holder')?.classList.remove(FLAG, FLAG_POPUP);
+      },
     };
   })();
   // Input placeholder: default = SillyTavern's own; hide = empty; custom = replace only the connected text (the no-connection text stays).
@@ -3268,6 +3380,7 @@
   function pollTick() {
     if (doc.hidden || dead) return;
     themeFocusCopies.watch();
+    coreHasGuard.check();
     if (!panel) inputTextController.sync(appliedSettings().inputText);
     if (layoutMobileState !== null && mobileLayout() !== layoutMobileState && !panel) { refresh(false); return; }
     beginPass();
@@ -5410,6 +5523,7 @@
     homeController.dispose();
     topbarFold.dispose();
     themeFocusCopies.dispose();
+    coreHasGuard.dispose();
     inputTextController.dispose();
     koLocaleController.dispose();
     rollback();
@@ -5489,6 +5603,7 @@
       wandFrame = host.requestAnimationFrame(runWandCheck);
       wandTimer = host.setTimeout(runWandCheck, 120);
     });
+    coreHasGuard.install();
     installEntryPoints(); refresh();
     themeFocusCopies.watch();
     const layoutQuery = host.matchMedia?.(MOBILE_LAYOUT_QUERY);
